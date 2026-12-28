@@ -1,0 +1,107 @@
+name: CD - Manual Deployment to EC2
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Docker image tag (Git commit SHA)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-ec2
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy selected version to EC2
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Configure secure SSH
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST_KEY: ${{ secrets.EC2_HOST_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2.pem
+          chmod 600 ~/.ssh/ec2.pem
+          printf '%s %s\n' "$EC2_HOST" "$EC2_HOST_KEY" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Deploy Docker image
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$TAG" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "Invalid Git commit SHA"
+            exit 1
+          fi
+
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:$TAG"
+
+          ssh -i ~/.ssh/ec2.pem \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            -o StrictHostKeyChecking=yes \
+            "$EC2_USER@$EC2_HOST" \
+            bash -s -- "$IMAGE" "$TAG" <<'REMOTE'
+          set -euo pipefail
+
+          IMAGE="$1"
+          TAG="$2"
+
+          echo "Downloading selected image..."
+          docker pull "$IMAGE"
+
+          echo "Replacing application container..."
+          docker rm -f cicd-app 2>/dev/null || true
+
+          docker run -d \
+            --name cicd-app \
+            --restart unless-stopped \
+            -p 80:3000 \
+            "$IMAGE"
+
+          echo "Checking HTTP health..."
+          for i in $(seq 1 30); do
+            STATUS=$(curl -s -o /dev/null -w '%{http_code}' \
+              --max-time 3 http://127.0.0.1/api/health || true)
+
+            if [ "$STATUS" = "200" ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          test "$STATUS" = "200"
+          echo "HTTP Status: $STATUS"
+
+          echo "Checking deployed version..."
+          VERSION=$(curl -fsS http://127.0.0.1/api/version)
+          echo "$VERSION"
+
+          ACTUAL=$(printf '%s' "$VERSION" | python3 -c \
+            'import sys,json; print(json.load(sys.stdin)["commit"])')
+
+          test "$ACTUAL" = "$TAG"
+
+          docker inspect --format '{{.Config.Image}}' cicd-app
+          docker ps --filter name=cicd-app
+
+          echo "Deployment successful"
+          REMOTE
+
+      - name: Clean SSH credentials
+        if: always()
+        run: rm -f ~/.ssh/ec2.pem
