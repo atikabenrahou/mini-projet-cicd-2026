@@ -2,7 +2,7 @@
 
 const app = express();
 
-const version = 'V1';
+const version = 'V2';
 const commit = process.env.APP_VERSION || 'local';
 
 app.get('/', (req, res) => {
@@ -87,3 +87,4 @@ app.get('/api/version', (req, res) => {
 });
 
 module.exports = app;
+
